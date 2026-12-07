@@ -20,4 +20,5 @@ enum SignatureScheme {
   BLS12381 = 4;
   ZKLOGIN = 5;
   PASSKEY = 6;
+  MLDSA65 = 7;
 }

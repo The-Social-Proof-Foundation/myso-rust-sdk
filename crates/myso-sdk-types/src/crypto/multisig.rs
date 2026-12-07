@@ -1,5 +1,7 @@
 use super::Ed25519PublicKey;
 use super::Ed25519Signature;
+use super::MlDsa65PublicKey;
+use super::MlDsa65Signature;
 use super::PasskeyAuthenticator;
 use super::PasskeyPublicKey;
 use super::Secp256k1PublicKey;
@@ -55,6 +57,7 @@ pub enum MultisigMemberPublicKey {
     Secp256r1(Secp256r1PublicKey),
     ZkLogin(ZkLoginPublicIdentifier),
     Passkey(PasskeyPublicKey),
+    MlDsa65(Box<MlDsa65PublicKey>),
 }
 
 /// A member in a multisig committee
@@ -274,8 +277,27 @@ impl MultisigAggregatedSignature {
     }
 
     /// Configure with a legacy roaring bitmap
+    #[deprecated(note = "use `try_with_legacy_bitmap`, which rejects unserializable bitmaps")]
     pub fn with_legacy_bitmap(&mut self, legacy_bitmap: crate::Bitmap) {
         self.legacy_bitmap = Some(legacy_bitmap);
+    }
+
+    /// Configure with a legacy roaring bitmap.
+    ///
+    /// When a legacy bitmap is present, this signature serializes in the
+    /// legacy format, which carries the signer set only as the roaring
+    /// bitmap and can only encode Ed25519, Secp256k1, and Secp256r1
+    /// committee members. Returns an error, leaving `self` unchanged, if
+    /// `legacy_bitmap` does not encode the same signer set as
+    /// [`Self::bitmap`] or if the committee has a member that the legacy
+    /// format cannot encode.
+    pub fn try_with_legacy_bitmap(
+        &mut self,
+        legacy_bitmap: crate::Bitmap,
+    ) -> Result<(), InvalidLegacyBitmapError> {
+        validate_legacy_bitmap(&self.committee, self.bitmap, &legacy_bitmap)?;
+        self.legacy_bitmap = Some(legacy_bitmap);
+        Ok(())
     }
 
     /// The committee for this aggregated signature
@@ -296,7 +318,6 @@ impl PartialEq for MultisigAggregatedSignature {
 impl Eq for MultisigAggregatedSignature {}
 
 /// Convert a roaring bitmap to plain bitmap.
-#[cfg(feature = "serde")]
 fn roaring_bitmap_to_u16(roaring: &crate::Bitmap) -> Result<BitmapUnit, &'static str> {
     let mut val = 0;
     for i in roaring.iter() {
@@ -307,6 +328,61 @@ fn roaring_bitmap_to_u16(roaring: &crate::Bitmap) -> Result<BitmapUnit, &'static
     }
     Ok(val)
 }
+
+/// Check that `legacy_bitmap` can be attached to a multisig with the given
+/// `committee` and `bitmap`.
+///
+/// The BCS legacy decoder always derives `bitmap` from the roaring bitmap, so
+/// requiring the same here keeps `bitmap()` and `to_bytes()` from reporting
+/// two different signer sets for one signature. The legacy member encoding
+/// (`Base64MultisigMemberPublicKey`) only supports Ed25519, Secp256k1, and
+/// Secp256r1, so any other member would make `to_bytes()` fail to serialize
+/// the legacy form and panic.
+fn validate_legacy_bitmap(
+    committee: &MultisigCommittee,
+    bitmap: BitmapUnit,
+    legacy_bitmap: &crate::Bitmap,
+) -> Result<(), InvalidLegacyBitmapError> {
+    let derived = roaring_bitmap_to_u16(legacy_bitmap).map_err(InvalidLegacyBitmapError)?;
+    if derived != bitmap {
+        return Err(InvalidLegacyBitmapError(
+            "bitmap does not match legacy_bitmap",
+        ));
+    }
+
+    for member in &committee.members {
+        let reason = match member.public_key {
+            MultisigMemberPublicKey::Ed25519(_)
+            | MultisigMemberPublicKey::Secp256k1(_)
+            | MultisigMemberPublicKey::Secp256r1(_) => continue,
+            MultisigMemberPublicKey::ZkLogin(_) => {
+                "zklogin member is not representable in legacy multisig"
+            }
+            MultisigMemberPublicKey::Passkey(_) => {
+                "passkey member is not representable in legacy multisig"
+            }
+            MultisigMemberPublicKey::MlDsa65(_) => {
+                "mldsa65 member is not representable in legacy multisig"
+            }
+        };
+        return Err(InvalidLegacyBitmapError(reason));
+    }
+
+    Ok(())
+}
+
+/// Error returned when a legacy roaring bitmap cannot be attached to a
+/// [`MultisigAggregatedSignature`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidLegacyBitmapError(&'static str);
+
+impl std::fmt::Display for InvalidLegacyBitmapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InvalidLegacyBitmapError {}
 
 /// A signature from a member of a multisig committee.
 ///
@@ -334,6 +410,7 @@ pub enum MultisigMemberSignature {
     Secp256r1(Secp256r1Signature),
     ZkLogin(Box<ZkLoginAuthenticator>),
     Passkey(PasskeyAuthenticator),
+    MlDsa65(Box<MlDsa65Signature>),
 }
 
 #[cfg(feature = "serde")]
@@ -393,6 +470,9 @@ mod serialization {
                 MultisigMemberPublicKey::Passkey(_) => Err(serde::ser::Error::custom(
                     "passkey not supported in legacy multisig",
                 )),
+                MultisigMemberPublicKey::MlDsa65(_) => Err(serde::ser::Error::custom(
+                    "mldsa65 not supported in legacy multisig",
+                )),
             }
         }
     }
@@ -430,7 +510,8 @@ mod serialization {
                 SignatureScheme::Multisig
                 | SignatureScheme::Bls12381
                 | SignatureScheme::ZkLogin
-                | SignatureScheme::Passkey => {
+                | SignatureScheme::Passkey
+                | SignatureScheme::MlDsa65 => {
                     Err(serde::de::Error::custom("invalid public key type"))
                 }
             }
@@ -567,6 +648,13 @@ mod serialization {
         {
             if deserializer.is_human_readable() {
                 let readable = ReadableMultisigAggregatedSignature::deserialize(deserializer)?;
+                // An untrusted JSON payload must not be able to produce a
+                // value whose `bitmap()` and `to_bytes()` disagree on the
+                // signer set, or whose `to_bytes()` panics.
+                if let Some(legacy_bitmap) = &readable.legacy_bitmap {
+                    validate_legacy_bitmap(&readable.committee, readable.bitmap, legacy_bitmap)
+                        .map_err(serde::de::Error::custom)?;
+                }
                 Ok(Self {
                     signatures: readable.signatures,
                     bitmap: readable.bitmap,
@@ -658,6 +746,7 @@ mod serialization {
         Secp256r1(Secp256r1PublicKey),
         ZkLogin(ZkLoginPublicIdentifier),
         Passkey(PasskeyPublicKey),
+        MlDsa65(Box<MlDsa65PublicKey>),
     }
 
     #[derive(serde_derive::Serialize, serde_derive::Deserialize)]
@@ -669,6 +758,7 @@ mod serialization {
         Secp256r1 { public_key: Secp256r1PublicKey },
         ZkLogin(ZkLoginPublicIdentifier),
         Passkey { public_key: PasskeyPublicKey },
+        MlDsa65 { public_key: Box<MlDsa65PublicKey> },
     }
 
     impl Serialize for MultisigMemberPublicKey {
@@ -701,6 +791,11 @@ mod serialization {
                             public_key: *public_key,
                         }
                     }
+                    MultisigMemberPublicKey::MlDsa65(public_key) => {
+                        ReadableMemberPublicKey::MlDsa65 {
+                            public_key: public_key.clone(),
+                        }
+                    }
                 };
                 readable.serialize(serializer)
             } else {
@@ -719,6 +814,9 @@ mod serialization {
                     }
                     MultisigMemberPublicKey::Passkey(public_key) => {
                         MemberPublicKey::Passkey(*public_key)
+                    }
+                    MultisigMemberPublicKey::MlDsa65(public_key) => {
+                        MemberPublicKey::MlDsa65(public_key.clone())
                     }
                 };
                 binary.serialize(serializer)
@@ -743,6 +841,7 @@ mod serialization {
                     }
                     ReadableMemberPublicKey::ZkLogin(public_id) => Self::ZkLogin(public_id),
                     ReadableMemberPublicKey::Passkey { public_key } => Self::Passkey(public_key),
+                    ReadableMemberPublicKey::MlDsa65 { public_key } => Self::MlDsa65(public_key),
                 })
             } else {
                 let binary = MemberPublicKey::deserialize(deserializer)?;
@@ -752,6 +851,7 @@ mod serialization {
                     MemberPublicKey::Secp256r1(public_key) => Self::Secp256r1(public_key),
                     MemberPublicKey::ZkLogin(public_id) => Self::ZkLogin(public_id),
                     MemberPublicKey::Passkey(public_key) => Self::Passkey(public_key),
+                    MemberPublicKey::MlDsa65(public_key) => Self::MlDsa65(public_key),
                 })
             }
         }
@@ -764,6 +864,7 @@ mod serialization {
         Secp256r1(Secp256r1Signature),
         ZkLogin(Box<ZkLoginAuthenticator>),
         Passkey(PasskeyAuthenticator),
+        MlDsa65(Box<MlDsa65Signature>),
     }
 
     #[derive(serde_derive::Serialize, serde_derive::Deserialize)]
@@ -775,6 +876,7 @@ mod serialization {
         Secp256r1 { signature: Secp256r1Signature },
         ZkLogin(Box<ZkLoginAuthenticator>),
         Passkey(PasskeyAuthenticator),
+        MlDsa65 { signature: Box<MlDsa65Signature> },
     }
 
     impl Serialize for MultisigMemberSignature {
@@ -805,6 +907,11 @@ mod serialization {
                     MultisigMemberSignature::Passkey(authenticator) => {
                         ReadableMemberSignature::Passkey(authenticator.clone())
                     }
+                    MultisigMemberSignature::MlDsa65(signature) => {
+                        ReadableMemberSignature::MlDsa65 {
+                            signature: signature.clone(),
+                        }
+                    }
                 };
                 readable.serialize(serializer)
             } else {
@@ -823,6 +930,9 @@ mod serialization {
                     }
                     MultisigMemberSignature::Passkey(authenticator) => {
                         MemberSignature::Passkey(authenticator.clone())
+                    }
+                    MultisigMemberSignature::MlDsa65(signature) => {
+                        MemberSignature::MlDsa65(signature.clone())
                     }
                 };
                 binary.serialize(serializer)
@@ -843,6 +953,7 @@ mod serialization {
                     ReadableMemberSignature::Secp256r1 { signature } => Self::Secp256r1(signature),
                     ReadableMemberSignature::ZkLogin(authenticator) => Self::ZkLogin(authenticator),
                     ReadableMemberSignature::Passkey(authenticator) => Self::Passkey(authenticator),
+                    ReadableMemberSignature::MlDsa65 { signature } => Self::MlDsa65(signature),
                 })
             } else {
                 let binary = MemberSignature::deserialize(deserializer)?;
@@ -852,8 +963,195 @@ mod serialization {
                     MemberSignature::Secp256r1(signature) => Self::Secp256r1(signature),
                     MemberSignature::ZkLogin(authenticator) => Self::ZkLogin(authenticator),
                     MemberSignature::Passkey(authenticator) => Self::Passkey(authenticator),
+                    MemberSignature::MlDsa65(signature) => Self::MlDsa65(signature),
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    fn ed25519_member(byte: u8) -> MultisigMember {
+        MultisigMember::new(
+            MultisigMemberPublicKey::Ed25519(Ed25519PublicKey::new(
+                [byte; Ed25519PublicKey::LENGTH],
+            )),
+            1,
+        )
+    }
+
+    #[test]
+    fn try_with_legacy_bitmap_rejects_mismatched_bitmap() {
+        let committee = MultisigCommittee::new(vec![ed25519_member(1), ed25519_member(2)], 1);
+        let mut signature = MultisigAggregatedSignature::new(committee, Vec::new(), 0b10);
+
+        let err = signature
+            .try_with_legacy_bitmap([0].into_iter().collect())
+            .unwrap_err();
+        assert_eq!(err.to_string(), "bitmap does not match legacy_bitmap");
+
+        let err = signature
+            .try_with_legacy_bitmap([MAX_COMMITTEE_SIZE as u32].into_iter().collect())
+            .unwrap_err();
+        assert_eq!(err.to_string(), "invalid bitmap");
+
+        assert_eq!(signature.legacy_bitmap(), None);
+
+        let legacy_bitmap: crate::Bitmap = [1].into_iter().collect();
+        signature
+            .try_with_legacy_bitmap(legacy_bitmap.clone())
+            .unwrap();
+        assert_eq!(signature.legacy_bitmap(), Some(&legacy_bitmap));
+    }
+
+    // Regression test: attaching a legacy bitmap to a committee with a
+    // member that has no legacy encoding made `to_bytes()` panic.
+    #[test]
+    fn try_with_legacy_bitmap_rejects_unrepresentable_members() {
+        let zklogin = MultisigMemberPublicKey::ZkLogin(
+            ZkLoginPublicIdentifier::new(
+                "https://accounts.google.com".to_owned(),
+                "7".parse().unwrap(),
+            )
+            .unwrap(),
+        );
+        let passkey = MultisigMemberPublicKey::Passkey(PasskeyPublicKey::new(
+            Secp256r1PublicKey::new([2; Secp256r1PublicKey::LENGTH]),
+        ));
+        let mldsa65 = MultisigMemberPublicKey::MlDsa65(Box::new(MlDsa65PublicKey::new(
+            [0; MlDsa65PublicKey::LENGTH],
+        )));
+
+        for (public_key, scheme) in [
+            (zklogin, "zklogin"),
+            (passkey, "passkey"),
+            (mldsa65, "mldsa65"),
+        ] {
+            let committee = MultisigCommittee::new(
+                vec![ed25519_member(1), MultisigMember::new(public_key, 1)],
+                1,
+            );
+            let mut signature = MultisigAggregatedSignature::new(committee, Vec::new(), 0b1);
+
+            let err = signature
+                .try_with_legacy_bitmap([0].into_iter().collect())
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("{scheme} member is not representable in legacy multisig")
+            );
+            assert_eq!(signature.legacy_bitmap(), None);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn try_with_legacy_bitmap_round_trips_through_bcs() {
+        let committee = MultisigCommittee::new(vec![ed25519_member(1), ed25519_member(2)], 1);
+        let mut signature = MultisigAggregatedSignature::new(
+            committee,
+            vec![MultisigMemberSignature::Ed25519(Ed25519Signature::new(
+                [3; Ed25519Signature::LENGTH],
+            ))],
+            0b10,
+        );
+        signature
+            .try_with_legacy_bitmap([1].into_iter().collect())
+            .unwrap();
+
+        let signature = crate::UserSignature::Multisig(signature);
+        let bytes = signature.to_bytes();
+        assert_eq!(crate::UserSignature::from_bytes(&bytes).unwrap(), signature);
+    }
+
+    // Regression test: the JSON deserializer used to copy `bitmap` and
+    // `legacy_bitmap` straight onto the value without checking that
+    // they encoded the same signer set, letting a single payload carry
+    // one signer set observed by `bitmap()` and a different one emitted
+    // by `to_bytes()` (which prefers the legacy form when present). The
+    // BCS legacy branch always derives `bitmap` from `legacy_bitmap`, so
+    // the JSON path must reject inputs where those two fields disagree.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn json_dual_bitmap_must_be_consistent() {
+        let mut roaring = crate::Bitmap::new();
+        roaring.insert(5);
+        let legacy_b64 = {
+            use base64ct::Encoding;
+            let mut buf = Vec::new();
+            roaring.serialize_into(&mut buf).unwrap();
+            base64ct::Base64::encode_string(&buf)
+        };
+
+        // `bitmap` claims signer 0, `legacy_bitmap` claims signer 5.
+        let inconsistent = format!(
+            r#"{{"signatures":[],"bitmap":1,"legacy_bitmap":"{legacy_b64}",
+                "committee":{{"members":[],"threshold":0}}}}"#
+        );
+        let err = serde_json::from_str::<MultisigAggregatedSignature>(&inconsistent)
+            .expect_err("inconsistent dual bitmap must be rejected");
+        assert!(
+            err.to_string().contains("legacy_bitmap"),
+            "unexpected error: {err}"
+        );
+
+        // The canonical form (bitmap derived from legacy_bitmap) is
+        // accepted.
+        let consistent = format!(
+            r#"{{"signatures":[],"bitmap":{},"legacy_bitmap":"{legacy_b64}",
+                "committee":{{"members":[],"threshold":0}}}}"#,
+            1u16 << 5,
+        );
+        serde_json::from_str::<MultisigAggregatedSignature>(&consistent)
+            .expect("consistent dual bitmap must be accepted");
+    }
+
+    // Regression test: `to_bytes()` used to panic via
+    // `.expect("serialization cannot fail")` when `legacy_bitmap` was
+    // present alongside a ZkLogin or Passkey committee member, because
+    // the legacy member encoding (`Base64MultisigMemberPublicKey`)
+    // explicitly returns `Err` for those variants. The JSON
+    // deserializer must reject the combination so an attacker cannot
+    // craft a payload that crashes a consumer on its first `to_bytes()`.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn json_legacy_bitmap_with_zklogin_member_is_rejected() {
+        let legacy_b64 = {
+            use base64ct::Encoding;
+            let mut buf = Vec::new();
+            crate::Bitmap::new().serialize_into(&mut buf).unwrap();
+            base64ct::Base64::encode_string(&buf)
+        };
+
+        let payload = format!(
+            r#"{{
+                "signatures":[],
+                "bitmap":0,
+                "legacy_bitmap":"{legacy_b64}",
+                "committee":{{
+                    "members":[{{
+                        "public_key":{{
+                            "scheme":"zklogin",
+                            "iss":"https://accounts.google.com",
+                            "address_seed":"7"
+                        }},
+                        "weight":1
+                    }}],
+                    "threshold":1
+                }}
+            }}"#
+        );
+        let err = serde_json::from_str::<MultisigAggregatedSignature>(&payload)
+            .expect_err("zklogin member with legacy bitmap must be rejected");
+        assert!(
+            err.to_string().contains("zklogin"),
+            "unexpected error: {err}"
+        );
     }
 }
